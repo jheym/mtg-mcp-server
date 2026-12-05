@@ -30,6 +30,7 @@ from mtg_mcp_server.providers.scryfall_bulk import scryfall_bulk_mcp
 from mtg_mcp_server.providers.seventeen_lands import draft_mcp
 from mtg_mcp_server.providers.spellbook import spellbook_mcp
 from mtg_mcp_server.providers.spicerack import spicerack_mcp
+from mtg_mcp_server.request_logging import CallerLoggingMiddleware
 from mtg_mcp_server.services.cache import disable_all_caches
 from mtg_mcp_server.workflows.server import workflow_mcp
 
@@ -105,6 +106,10 @@ except Exception:
 
 if _settings.disable_cache:
     disable_all_caches()
+
+# Per-call logging (caller email, tool, duration). Added before auth so it is the
+# outermost layer and also records calls the allowlist rejects.
+mcp.add_middleware(CallerLoggingMiddleware())
 
 # Optional Google sign-in (HTTP only; FastMCP skips auth checks on stdio).
 # Off unless MTG_MCP_GOOGLE_CLIENT_ID is set; Settings validation fails closed

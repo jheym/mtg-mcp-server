@@ -1042,3 +1042,124 @@ class TestBudgetUpgradeResponseFormat:
         )
 
         assert len(concise.markdown) < len(detailed.markdown)
+
+
+class TestBudgetUpgradePricing:
+    """budget_upgrade prices from bulk data first and bounds the Scryfall fallback."""
+
+    async def test_bulk_prices_skip_scryfall(
+        self,
+        scryfall: AsyncMock,
+        edhrec: AsyncMock,
+        mock_edhrec_data: EDHRECCommanderData,
+        sol_ring: Card,
+    ) -> None:
+        """Cards bulk data can price never hit the Scryfall API."""
+        edhrec.commander_top_cards = AsyncMock(return_value=mock_edhrec_data)
+        names = [c.name for cl in mock_edhrec_data.cardlists for c in cl.cardviews]
+        bulk = AsyncMock()
+        bulk.get_cards = AsyncMock(
+            return_value={
+                n: sol_ring.model_copy(update={"name": n, "prices": CardPrices(usd="1.00")})
+                for n in names
+            }
+        )
+        scryfall.get_card_by_name = AsyncMock(
+            side_effect=AssertionError("API should not be called")
+        )
+
+        result = await budget_upgrade(
+            COMMANDER_NAME, budget=5.00, scryfall=scryfall, edhrec=edhrec, bulk=bulk
+        )
+
+        scryfall.get_card_by_name.assert_not_called()
+        assert len(result.data["suggestions"]) == len(set(names))
+
+    async def test_bulk_miss_and_unpriced_fall_back_to_scryfall(
+        self,
+        scryfall: AsyncMock,
+        edhrec: AsyncMock,
+        mock_edhrec_data: EDHRECCommanderData,
+        sol_ring: Card,
+    ) -> None:
+        """Bulk misses and bulk cards without a USD price are looked up on Scryfall."""
+        edhrec.commander_top_cards = AsyncMock(return_value=mock_edhrec_data)
+        names = list(
+            dict.fromkeys(c.name for cl in mock_edhrec_data.cardlists for c in cl.cardviews)
+        )
+        assert len(names) >= 3
+        hit, unpriced, miss = names[0], names[1], names[2]
+        bulk_map: dict[str, Card | None] = {n: None for n in names}
+        bulk_map[hit] = sol_ring.model_copy(update={"name": hit, "prices": CardPrices(usd="1.00")})
+        bulk_map[unpriced] = sol_ring.model_copy(update={"name": unpriced, "prices": CardPrices()})
+        bulk = AsyncMock()
+        bulk.get_cards = AsyncMock(return_value=bulk_map)
+
+        async def _api(name: str) -> Card:
+            return sol_ring.model_copy(update={"name": name, "prices": CardPrices(usd="2.00")})
+
+        scryfall.get_card_by_name = AsyncMock(side_effect=_api)
+
+        result = await budget_upgrade(
+            COMMANDER_NAME, budget=5.00, scryfall=scryfall, edhrec=edhrec, bulk=bulk
+        )
+
+        looked_up = {call.args[0] for call in scryfall.get_card_by_name.call_args_list}
+        assert hit not in looked_up
+        assert {unpriced, miss} <= looked_up
+        suggested = {s["name"] for s in result.data["suggestions"]}
+        assert {hit, unpriced, miss} <= suggested
+
+    async def test_slow_scryfall_fallback_is_time_limited(
+        self,
+        scryfall: AsyncMock,
+        edhrec: AsyncMock,
+        mock_edhrec_data: EDHRECCommanderData,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A stalled Scryfall (e.g. 429 Retry-After loop) cannot hang the call."""
+        import asyncio
+
+        from mtg_mcp_server.workflows import commander
+
+        monkeypatch.setattr(commander, "_PRICE_FALLBACK_TIMEOUT_S", 0.05)
+        edhrec.commander_top_cards = AsyncMock(return_value=mock_edhrec_data)
+
+        async def _stall(name: str) -> Card:
+            await asyncio.sleep(60)
+            raise AssertionError("unreachable")
+
+        scryfall.get_card_by_name = AsyncMock(side_effect=_stall)
+
+        result = await asyncio.wait_for(
+            budget_upgrade(COMMANDER_NAME, budget=5.00, scryfall=scryfall, edhrec=edhrec),
+            timeout=5,
+        )
+
+        assert result.data["suggestions"] == []
+        assert "could not be priced" in result.markdown
+
+    async def test_fallback_is_capped(
+        self,
+        scryfall: AsyncMock,
+        edhrec: AsyncMock,
+        mock_edhrec_data: EDHRECCommanderData,
+        sol_ring: Card,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """At most _PRICE_FALLBACK_MAX cards are looked up on the API."""
+        from mtg_mcp_server.workflows import commander
+
+        monkeypatch.setattr(commander, "_PRICE_FALLBACK_MAX", 1)
+        edhrec.commander_top_cards = AsyncMock(return_value=mock_edhrec_data)
+
+        async def _api(name: str) -> Card:
+            return sol_ring.model_copy(update={"name": name, "prices": CardPrices(usd="1.00")})
+
+        scryfall.get_card_by_name = AsyncMock(side_effect=_api)
+
+        result = await budget_upgrade(COMMANDER_NAME, budget=5.00, scryfall=scryfall, edhrec=edhrec)
+
+        assert scryfall.get_card_by_name.call_count == 1
+        assert len(result.data["suggestions"]) == 1
+        assert "could not be priced" in result.markdown

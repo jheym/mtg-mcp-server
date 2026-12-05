@@ -440,6 +440,7 @@ async def budget_upgrade(
             num_suggestions=num_suggestions,
             scryfall=_require_scryfall(),
             edhrec=_require_edhrec(),
+            bulk=_bulk,
             on_progress=lambda step, total: _progress(ctx, step, total),
             response_format=response_format,
         )

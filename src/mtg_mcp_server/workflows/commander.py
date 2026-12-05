@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
     from mtg_mcp_server.services.edhrec import EDHRECClient
     from mtg_mcp_server.services.scryfall import ScryfallClient
+    from mtg_mcp_server.services.scryfall_bulk import ScryfallBulkClient
     from mtg_mcp_server.services.spellbook import SpellbookClient
     from mtg_mcp_server.types import Card, Combo, EDHRECCard, EDHRECCommanderData
 
@@ -33,6 +34,13 @@ log = structlog.get_logger(service="workflow.commander")
 # Cap output length to keep tool responses concise for LLM context windows.
 _MAX_COMBOS = 5
 _MAX_STAPLES = 10
+
+# budget_upgrade pricing: bulk data covers most cards with no rate limit. Only
+# cards bulk cannot price go to the Scryfall API, capped in count and time so a
+# 429 Retry-After loop cannot run a call into the server's request timeout.
+_PRICE_FALLBACK_MAX = 40
+_PRICE_FALLBACK_CONCURRENCY = 10
+_PRICE_FALLBACK_TIMEOUT_S = 45.0
 
 
 def _fmt_synergy(value: float) -> str:
@@ -678,6 +686,79 @@ async def card_comparison(
     return WorkflowResult(markdown="\n".join(lines), data=data)
 
 
+async def _price_cards(
+    names: list[str],
+    *,
+    bulk: ScryfallBulkClient | None,
+    scryfall: ScryfallClient,
+) -> tuple[dict[str, Card], int, int]:
+    """Look up prices for ``names``: bulk data first, then a bounded Scryfall fallback.
+
+    Cards that bulk data has with a USD price never touch the API. The rest (bulk
+    disabled, bulk miss, or an oracle printing with no price) go to Scryfall, at
+    most ``_PRICE_FALLBACK_MAX`` of them in input order (EDHREC order, so the most
+    relevant first), and the whole fallback stops after ``_PRICE_FALLBACK_TIMEOUT_S``.
+
+    Returns:
+        (cards by name, number of fallback lookups that failed or timed out,
+        number of cards skipped by the fallback cap)
+    """
+    priced: dict[str, Card] = {}
+    need_api = names
+    if bulk is not None:
+        try:
+            bulk_map = await bulk.get_cards(names)
+        except Exception:
+            log.warning("budget_upgrade.bulk_error", count=len(names), exc_info=True)
+        else:
+            need_api = []
+            for name in names:
+                card = bulk_map.get(name)
+                if card is not None and card.prices.usd is not None:
+                    priced[name] = card
+                else:
+                    need_api.append(name)
+
+    skipped = max(0, len(need_api) - _PRICE_FALLBACK_MAX)
+    need_api = need_api[:_PRICE_FALLBACK_MAX]
+    if not need_api:
+        return priced, 0, skipped
+
+    sem = asyncio.Semaphore(_PRICE_FALLBACK_CONCURRENCY)
+
+    async def _fetch(name: str) -> Card:
+        async with sem:
+            return await scryfall.get_card_by_name(name)
+
+    tasks = {name: asyncio.create_task(_fetch(name)) for name in need_api}
+    _, pending = await asyncio.wait(tasks.values(), timeout=_PRICE_FALLBACK_TIMEOUT_S)
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    failures = 0
+    for name, task in tasks.items():
+        if task in pending:
+            failures += 1
+            continue
+        exc = task.exception()
+        if exc is not None:
+            log.debug("budget_upgrade.price_failed", card=name, error=str(exc))
+            failures += 1
+            continue
+        priced[name] = task.result()
+
+    log.info(
+        "budget_upgrade.price_fallback",
+        requested=len(need_api),
+        failed=failures,
+        timed_out=len(pending),
+        skipped=skipped,
+    )
+    return priced, failures, skipped
+
+
 async def budget_upgrade(
     commander_name: str,
     *,
@@ -685,6 +766,7 @@ async def budget_upgrade(
     num_suggestions: int = 10,
     scryfall: ScryfallClient,
     edhrec: EDHRECClient | None,
+    bulk: ScryfallBulkClient | None = None,
     on_progress: Callable[[int, int], Awaitable[None]] | None = None,
     response_format: Literal["detailed", "concise"] = "detailed",
 ) -> WorkflowResult:
@@ -697,8 +779,9 @@ async def budget_upgrade(
         commander_name: The commander to find upgrades for.
         budget: Maximum price per card in USD.
         num_suggestions: Number of top suggestions to return.
-        scryfall: Initialized ScryfallClient.
+        scryfall: Initialized ScryfallClient (fallback price source).
         edhrec: Initialized EDHRECClient, or None if disabled.
+        bulk: Initialized ScryfallBulkClient for rate-limit-free prices, or None.
         on_progress: Optional callback for progress reporting.
 
     Returns:
@@ -736,31 +819,22 @@ async def budget_upgrade(
             data={"commander_name": commander_name, "budget": budget, "suggestions": []},
         )
 
-    # Step 2/2: Fetch Scryfall prices in parallel
+    # Step 2/2: Price the staples (bulk data first, capped Scryfall fallback)
     if on_progress is not None:
         await on_progress(2, 2)
 
-    # Limit concurrent Scryfall requests to avoid overwhelming the connection pool.
-    sem = asyncio.Semaphore(10)
+    names = list(dict.fromkeys(ecard.name for ecard in all_edhrec_cards))
+    priced, price_failures, unpriced = await _price_cards(names, bulk=bulk, scryfall=scryfall)
 
-    async def _fetch_price(name: str) -> Card:
-        """Fetch a single card's price with concurrency limiting."""
-        async with sem:
-            return await scryfall.get_card_by_name(name)
-
-    price_tasks = [_fetch_price(ecard.name) for ecard in all_edhrec_cards]
-    price_results = await asyncio.gather(*price_tasks, return_exceptions=True)
-
-    # Build candidates: pair EDHREC data with Scryfall prices
+    # Build candidates: pair EDHREC data with prices
     candidates: list[tuple[EDHRECCard, float, float]] = []  # (edhrec, price, synergy_per_dollar)
-    price_failures = 0
-    for ecard, price_result in zip(all_edhrec_cards, price_results, strict=True):
-        if isinstance(price_result, BaseException):
-            log.debug("budget_upgrade.price_failed", card=ecard.name, error=str(price_result))
-            price_failures += 1
+    seen: set[str] = set()
+    for ecard in all_edhrec_cards:
+        if ecard.name in seen:
             continue
-        scryfall_card: Card = price_result
-        if scryfall_card.prices.usd is None:
+        seen.add(ecard.name)
+        scryfall_card = priced.get(ecard.name)
+        if scryfall_card is None or scryfall_card.prices.usd is None:
             continue
         price = float(scryfall_card.prices.usd)
         if price > budget:
@@ -773,6 +847,8 @@ async def budget_upgrade(
         msg = f"No cards found under ${budget:.2f} for {commander_name}.\n\n"
         if price_failures:
             msg += f"Note: {price_failures} card(s) could not be priced due to Scryfall errors.\n"
+        if unpriced:
+            msg += f"Note: {unpriced} lower-ranked card(s) were not priced (lookup limit).\n"
         msg += "Try increasing the budget ceiling."
         return WorkflowResult(
             markdown=msg,
@@ -796,6 +872,13 @@ async def budget_upgrade(
         lines.append(
             f"| {rank} | {ecard.name} | {_fmt_synergy(ecard.synergy)} | "
             f"{ecard.inclusion}% | ${price:.2f} | {spd:.2f} |"
+        )
+
+    if price_failures or unpriced:
+        lines.append("")
+        lines.append(
+            f"*{price_failures + unpriced} of {len(names)} staples could not be priced "
+            "and were left out.*"
         )
 
     # Data Sources footer (detailed only)

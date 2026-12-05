@@ -33,6 +33,9 @@ def configure_logging(level: str = "INFO") -> None:
         )
     structlog.configure(
         processors=[
+            # Pulls in per-call fields (email, request_id, tool) bound by
+            # CallerLoggingMiddleware, so every line in a tool call is attributable.
+            structlog.contextvars.merge_contextvars,
             structlog.stdlib.add_log_level,
             structlog.processors.TimeStamper(fmt="iso"),
             structlog.processors.JSONRenderer(),

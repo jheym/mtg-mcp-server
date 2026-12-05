@@ -13,8 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`MTG_MCP_GOOGLE_CLIENT_ID` and related vars; off by default, fails closed on
   partial config). Optional Redis-backed OAuth state via the `auth-redis` extra.
   See `docs/REMOTE_AUTH.md`.
+- Per-call request logging: every tool call logs `tool_call.start` and `tool_call`
+  (outcome, duration) with the caller's verified email, tool name and a request ID,
+  and those fields are attached to every log line emitted during the call.
 
 ### Fixed
+
+- `budget_upgrade` no longer hangs until the server timeout when Scryfall rate-limits.
+  Prices now come from bulk data first; only cards bulk data cannot price go to the
+  Scryfall API, capped at 40 lookups and 45 seconds. Unpriced staples are noted in
+  the output.
 
 - `suggest_sideboard` now filters sideboard candidates by the deck's color identity,
   preventing off-color recommendations. Colorless cards still pass the filter.
